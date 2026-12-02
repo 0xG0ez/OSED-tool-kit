@@ -142,6 +142,78 @@ class ShellcodeHelperTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             variables.set_variable_data("buffer", [0x100])
 
+    def test_set_variable_data_keeps_clean_bytes_as_moves(self):
+        variables = ShellcodeHelper(bad_bytes={0x00, 0x0A, 0x0D})
+        variables.add("buffer", reserve=0x04)
+
+        self.assertEqual(
+            variables.set_variable_data("buffer", b"AB"),
+            [
+                "lea edi, [ebp-0x10]",
+                "mov byte ptr[edi], 0x41;",
+                "inc edi;",
+                "mov byte ptr[edi], 0x42;",
+            ],
+        )
+
+    def test_set_variable_data_reworks_bad_bytes_into_arithmetic(self):
+        # 0x0A and 0x0D are forbidden, so they must not appear as immediates.
+        variables = ShellcodeHelper(bad_bytes={0x00, 0x0A, 0x0D})
+        variables.add("buffer", reserve=0x08)
+
+        self.assertEqual(
+            variables.set_variable_data("buffer", bytes([0x0A, 0x00, 0x0D])),
+            [
+                "lea edi, [ebp-0x14]",
+                "sub byte ptr[edi], 0xf6;",  # 0 - 0xf6 == 0x0a
+                "inc edi;",
+                "inc edi;",  # 0x00 stays implicit in the pre-zeroed buffer
+                "sub byte ptr[edi], 0xf3;",  # 0 - 0xf3 == 0x0d
+            ],
+        )
+
+    def test_set_variable_data_bad_bytes_are_never_immediates(self):
+        bad_bytes = {0x00, 0x0A, 0x0D, 0x25, 0x26, 0x3D}
+        variables = ShellcodeHelper(bad_bytes=bad_bytes)
+        variables.add("buffer", reserve=0x10)
+
+        instructions = variables.set_variable_data(
+            "buffer", bytes([0x02, 0x00, 0x01, 0xBB, 0x0A, 0x0D, 0x8C, 0x32])
+        )
+
+        for instruction in instructions[1:]:  # skip the `lea`
+            immediate = instruction.rsplit(",", 1)[-1].strip().rstrip(";")
+            if immediate.startswith("0x"):
+                self.assertNotIn(int(immediate, 16), bad_bytes)
+
+    def test_plan_byte_write_falls_back_when_arithmetic_opcode_is_forbidden(self):
+        # If 0x80 (the add/sub/xor opcode) is forbidden, build the byte in a
+        # scratch register and store its low half instead.
+        variables = ShellcodeHelper(bad_bytes={0x00, 0x0A, 0x80})
+
+        self.assertEqual(
+            variables._plan_byte_write(0x0A, "edi"),
+            [
+                "mov eax, 0xfffffff6;",
+                "neg eax;",
+                "mov byte ptr[edi], al;",
+            ],
+        )
+
+    def test_push_word_uses_compact_null_free_form_when_clean(self):
+        self.assertEqual(
+            ShellcodeHelper().push_word(0x0202),
+            ["xor eax, eax;", "mov ax, 0x202;", "push eax;"],
+        )
+
+    def test_push_word_avoids_a_forbidden_literal(self):
+        # 0x0202 cannot appear as a literal when 0x02 is forbidden, so fall
+        # back to a bad-byte-free dword construction of the same value.
+        self.assertEqual(
+            ShellcodeHelper(bad_bytes={0x00, 0x02}).push_word(0x0202),
+            ["mov eax, 0xfffffdfe;", "neg eax;", "push eax;"],
+        )
+
     def test_reports_variables_and_total_reserved_space(self):
         variables = ShellcodeHelper()
         variables.add("buffer", reserve=0x20)
